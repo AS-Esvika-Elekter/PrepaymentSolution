@@ -29,7 +29,7 @@ table 60101 "ESV PP Allocation"
         field(11; "Applied Amount"; Decimal) { CaptionML = ENU = 'Applied Amount', ETI = 'Seotud summa'; }
         field(12; "Credit Target Invoice No."; Code[20])
         {
-            CaptionML = ENU = 'Credit Target Invoice No.', ETI = 'Kreeditarve nr';
+            CaptionML = ENU = 'Credit Target Invoice No.', ETI = 'Kreedit sihtarve nr';
             TableRelation = "Sales Invoice Header"."No." where("Bill-to Customer No." = field("Customer No."));
             trigger OnValidate()
             begin

@@ -24,7 +24,8 @@ pageextension 60100 "ESV PP Payment Journal" extends "Payment Reconciliation Jou
                 CaptionML = ENU = 'Allocation Status', ETI = 'Jaotuse staatus';
                 ApplicationArea = All;
                 Editable = false;
-                ToolTip = 'Specifies the current plan status. A blank value means that there is no allocation plan.';
+                StyleExpr = PlanStatusStyle;
+                ToolTip = 'Specifies the plan status. Green indicates that the allocated cash matches the transaction amount and credit memos have target invoices in the plan. Red indicates that the allocation needs review.';
             }
             field(ESVPPAllocated; AllocatedAmount)
             {
@@ -166,13 +167,39 @@ pageextension 60100 "ESV PP Payment Journal" extends "Payment Reconciliation Jou
     begin
         Clear(DocumentReferences);
         Clear(PlanStatusText);
+        Clear(PlanStatusStyle);
         Clear(AllocatedAmount);
         if Plan.Get(Rec.SystemId) then begin
             DocumentReferences := Mgt.GetDocumentReferences(Plan.ID);
             PlanStatusText := Format(Plan.Status);
             Plan.CalcFields("Cash Allocated");
             AllocatedAmount := Plan."Cash Allocated";
+            if (AllocatedAmount <> Rec."Statement Amount") or HasUnresolvedCredit(Plan.ID) then
+                PlanStatusStyle := Format(PageStyle::Unfavorable)
+            else
+                PlanStatusStyle := Format(PageStyle::Favorable);
         end;
+    end;
+
+    local procedure HasUnresolvedCredit(PlanID: Guid): Boolean
+    var
+        Credit: Record "ESV PP Allocation";
+        Invoice: Record "ESV PP Allocation";
+    begin
+        Credit.SetRange("Plan ID", PlanID);
+        Credit.SetRange("Document Type", Credit."Document Type"::"Credit Memo");
+        Credit.SetFilter(Amount, '>%1', 0);
+        Credit.SetLoadFields("Credit Target Invoice No.");
+        if Credit.FindSet() then begin
+            Invoice.SetRange("Plan ID", PlanID);
+            Invoice.SetRange("Document Type", Invoice."Document Type"::Invoice);
+            repeat
+                Invoice.SetRange("Document No.", Credit."Credit Target Invoice No.");
+                if Invoice.IsEmpty() then
+                    exit(true);
+            until Credit.Next() = 0;
+        end;
+        exit(false);
     end;
 
     local procedure OpenAllocation()
@@ -187,5 +214,6 @@ pageextension 60100 "ESV PP Payment Journal" extends "Payment Reconciliation Jou
     var
         DocumentReferences: Text;
         PlanStatusText: Text;
+        PlanStatusStyle: Text;
         AllocatedAmount: Decimal;
 }

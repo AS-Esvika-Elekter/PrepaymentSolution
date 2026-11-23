@@ -26,7 +26,7 @@ table 60100 "ESV PP Payment Plan"
         field(13; "Approved At"; DateTime) { CaptionML = ENU = 'Approved At', ETI = 'Kinnitatud'; }
         field(14; "Cash Allocated"; Decimal)
         {
-            CaptionML = ENU = 'Cash Allocated', ETI = 'Määratud sularaha';
+            CaptionML = ENU = 'Cash Allocated', ETI = 'Jaotatud summa';
             FieldClass = FlowField;
             CalcFormula = sum("ESV PP Allocation".Amount where("Plan ID" = field(ID), "Document Type" = filter(<> "Credit Memo")));
             Editable = false;

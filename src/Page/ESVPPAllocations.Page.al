@@ -74,27 +74,45 @@ page 60102 "ESV PP Allocations"
                 ApplicationArea = All;
                 Image = NewDocument;
                 Enabled = IsDraft;
-                ToolTip = 'Select another document of the current row type from a list filtered by billing customer and currency. Existing plan documents are excluded.';
+                ToolTip = 'Choose a document type and add documents for the payment customer and currency. You can select multiple invoices.';
                 trigger OnAction()
                 var
                     Plan: Record "ESV PP Payment Plan";
                     Mgt: Codeunit "ESV PP Allocation Mgt.";
+                    DocumentType: Enum "ESV PP Document Type";
+                    DocumentNos: List of [Code[20]];
                     DocumentNo: Code[20];
                 begin
                     Plan.Get(Rec."Plan ID");
                     Plan.TestField(Status, Plan.Status::Draft);
-                    case Rec."Document Type" of
-                        Rec."Document Type"::Order:
-                            DocumentNo := SelectOrder(Plan);
-                        Rec."Document Type"::Invoice:
-                            DocumentNo := SelectInvoice(Plan);
-                        Rec."Document Type"::"Credit Memo":
-                            DocumentNo := SelectCreditMemo(Plan);
+                    case StrMenu(StrSubstNo('%1,%2,%3', DocumentType::Order, DocumentType::Invoice, DocumentType::"Credit Memo"),
+                        Rec."Document Type".AsInteger() + 1, SelectDocumentTypeLbl)
+                    of
+                        0:
+                            exit;
+                        1:
+                            begin
+                                DocumentType := DocumentType::Order;
+                                DocumentNo := SelectOrder(Plan);
+                            end;
+                        2:
+                            begin
+                                DocumentType := DocumentType::Invoice;
+                                SelectInvoices(Plan, DocumentNos);
+                            end;
+                        3:
+                            begin
+                                DocumentType := DocumentType::"Credit Memo";
+                                DocumentNo := SelectCreditMemo(Plan);
+                            end;
                     end;
-                    if DocumentNo = '' then
+                    if DocumentNo <> '' then
+                        DocumentNos.Add(DocumentNo);
+                    if DocumentNos.Count() = 0 then
                         exit;
                     CurrPage.SaveRecord();
-                    Mgt.AddDocumentFromLine(Plan.ID, Rec."Line No.", DocumentNo);
+                    foreach DocumentNo in DocumentNos do
+                        Mgt.AddDocument(Plan.ID, DocumentType, DocumentNo);
                     CurrPage.Update(false);
                 end;
             }
@@ -111,7 +129,6 @@ page 60102 "ESV PP Allocations"
         SalesHeader.SetRange("Document Type", SalesHeader."Document Type"::Order);
         SalesHeader.SetRange("Bill-to Customer No.", Plan."Customer No.");
         SalesHeader.SetRange("Currency Code", Plan."Currency Code");
-        SalesHeader.SetFilter("No.", 'MT*');
         SalesHeader.FilterGroup(0);
         if SalesHeader.FindSet() then
             repeat
@@ -133,16 +150,16 @@ page 60102 "ESV PP Allocations"
         end;
     end;
 
-    local procedure SelectInvoice(Plan: Record "ESV PP Payment Plan"): Code[20]
+    local procedure SelectInvoices(Plan: Record "ESV PP Payment Plan"; var DocumentNos: List of [Code[20]])
     var
         Invoice: Record "Sales Invoice Header";
+        SelectedInvoice: Record "Sales Invoice Header";
         InvoiceList: Page "Posted Sales Invoices";
         DocumentFilter: Text;
     begin
         Invoice.FilterGroup(2);
         Invoice.SetRange("Bill-to Customer No.", Plan."Customer No.");
         Invoice.SetRange("Currency Code", Plan."Currency Code");
-        Invoice.SetFilter("No.", 'MA*');
         Invoice.FilterGroup(0);
         if Invoice.FindSet() then
             repeat
@@ -159,10 +176,13 @@ page 60102 "ESV PP Allocations"
         Invoice.FilterGroup(0);
         InvoiceList.SetTableView(Invoice);
         InvoiceList.LookupMode(true);
-        if InvoiceList.RunModal() = Action::LookupOK then begin
-            InvoiceList.GetRecord(Invoice);
-            exit(Invoice."No.");
-        end;
+        if InvoiceList.RunModal() <> Action::LookupOK then
+            exit;
+        InvoiceList.SetSelectionFilter(SelectedInvoice);
+        if SelectedInvoice.FindSet() then
+            repeat
+                DocumentNos.Add(SelectedInvoice."No.");
+            until SelectedInvoice.Next() = 0;
     end;
 
     local procedure SelectCreditMemo(Plan: Record "ESV PP Payment Plan"): Code[20]
@@ -174,7 +194,6 @@ page 60102 "ESV PP Allocations"
         CreditMemo.FilterGroup(2);
         CreditMemo.SetRange("Bill-to Customer No.", Plan."Customer No.");
         CreditMemo.SetRange("Currency Code", Plan."Currency Code");
-        CreditMemo.SetFilter("No.", 'KK*|KR*');
         CreditMemo.FilterGroup(0);
         if CreditMemo.FindSet() then
             repeat
@@ -250,5 +269,6 @@ page 60102 "ESV PP Allocations"
 
     var
         IsDraft: Boolean;
+        SelectDocumentTypeLbl: Label 'Choose the document type to add.';
         NoDocumentsTxt: Label 'There are no additional eligible documents of this type for the payment customer and currency.';
 }

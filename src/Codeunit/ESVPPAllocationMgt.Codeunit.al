@@ -15,7 +15,10 @@ codeunit 60101 "ESV PP Allocation Mgt."
         Allocation: Record "ESV PP Allocation";
         Parser: Codeunit "ESV PP Reference Parser";
         References: List of [Text];
-        ManualReferences: List of [Text];
+        ManualReferences: Dictionary of [Code[20], Enum "ESV PP Document Type"];
+        ReferenceTypes: Dictionary of [Code[20], Enum "ESV PP Document Type"];
+        DocumentNo: Code[20];
+        DocumentType: Enum "ESV PP Document Type";
         Reference: Text;
         LineNo: Integer;
     begin
@@ -28,7 +31,7 @@ codeunit 60101 "ESV PP Allocation Mgt."
             Allocation.SetRange("Manually Added", true);
             if Allocation.FindSet() then
                 repeat
-                    ManualReferences.Add(Allocation."Document No.");
+                    ManualReferences.Add(Allocation."Document No.", Allocation."Document Type");
                     if not References.Contains(Allocation."Document No.") then
                         References.Add(Allocation."Document No.");
                 until Allocation.Next() = 0;
@@ -38,7 +41,13 @@ codeunit 60101 "ESV PP Allocation Mgt."
         if References.Count() = 0 then
             Error(NoReferencesErr);
         CheckDuplicateTransaction(BankLine);
-        IdentifyCustomer(BankLine, References);
+        foreach Reference in References do begin
+            DocumentNo := CopyStr(Reference, 1, MaxStrLen(DocumentNo));
+            if not ManualReferences.Get(DocumentNo, DocumentType) then
+                DocumentType := GetReferenceType(DocumentNo);
+            ReferenceTypes.Add(DocumentNo, DocumentType);
+        end;
+        IdentifyCustomer(BankLine, ReferenceTypes);
         CheckBankLine(BankLine);
         Plan.Init();
         Plan.ID := BankLine.SystemId;
@@ -58,14 +67,15 @@ codeunit 60101 "ESV PP Allocation Mgt."
             Allocation."Plan ID" := Plan.ID;
             Allocation."Line No." := LineNo;
             Allocation."Document No." := CopyStr(Reference, 1, 20);
+            Allocation."Document Type" := ReferenceTypes.Get(Allocation."Document No.");
             Allocation."Customer No." := Plan."Customer No.";
             Allocation."Currency Code" := Plan."Currency Code";
-            Allocation."Manually Added" := ManualReferences.Contains(Reference);
+            Allocation."Manually Added" := ManualReferences.ContainsKey(Allocation."Document No.");
             ResolveDocument(Allocation);
             Allocation.Amount := Allocation."Open Amount";
             Allocation.Insert(true);
         end;
-        ProposeCreditTargets(Plan.ID);
+        ProposeCreditTargets(Plan.ID, true);
         Recalculate(Plan.ID);
     end;
 
@@ -94,11 +104,27 @@ codeunit 60101 "ESV PP Allocation Mgt."
 
     procedure AddDocument(PlanID: Guid; DocumentNo: Code[20])
     var
+        Parser: Codeunit "ESV PP Reference Parser";
+        References: List of [Text];
+    begin
+        Parser.Parse(DocumentNo, References);
+        if References.Count() <> 1 then
+            Error(FullDocumentNoErr);
+        if References.Get(1) <> DocumentNo then
+            Error(FullDocumentNoErr);
+        AddDocumentToPlan(PlanID, GetReferenceType(DocumentNo), DocumentNo, true);
+    end;
+
+    procedure AddDocument(PlanID: Guid; DocumentType: Enum "ESV PP Document Type"; DocumentNo: Code[20])
+    begin
+        AddDocumentToPlan(PlanID, DocumentType, DocumentNo, false);
+    end;
+
+    local procedure AddDocumentToPlan(PlanID: Guid; DocumentType: Enum "ESV PP Document Type"; DocumentNo: Code[20]; AllowSingleInvoiceFallback: Boolean)
+    var
         Plan: Record "ESV PP Payment Plan";
         BankLine: Record "Bank Acc. Reconciliation Line";
         Allocation: Record "ESV PP Allocation";
-        Parser: Codeunit "ESV PP Reference Parser";
-        References: List of [Text];
         RemainingCash: Decimal;
         NextLineNo: Integer;
     begin
@@ -108,10 +134,7 @@ codeunit 60101 "ESV PP Allocation Mgt."
         Plan.TestField("Payment Entry No.", 0);
         BankLine.GetBySystemId(Plan.ID);
         CheckSnapshot(Plan, BankLine);
-        Parser.Parse(DocumentNo, References);
-        if References.Count() <> 1 then
-            Error(FullDocumentNoErr);
-        if References.Get(1) <> DocumentNo then
+        if DocumentNo = '' then
             Error(FullDocumentNoErr);
         Allocation.SetRange("Plan ID", Plan.ID);
         Allocation.SetRange("Document No.", DocumentNo);
@@ -126,6 +149,7 @@ codeunit 60101 "ESV PP Allocation Mgt."
         Allocation."Plan ID" := Plan.ID;
         Allocation."Line No." := NextLineNo + 10000;
         Allocation."Document No." := DocumentNo;
+        Allocation."Document Type" := DocumentType;
         Allocation."Customer No." := Plan."Customer No.";
         Allocation."Currency Code" := Plan."Currency Code";
         Allocation."Manually Added" := true;
@@ -135,8 +159,13 @@ codeunit 60101 "ESV PP Allocation Mgt."
             if Allocation.Amount > RemainingCash then
                 Allocation.Amount := RemainingCash;
         Allocation.Insert(true);
-        // Keep previously reviewed amounts. Approval validates the complete cash/credit allocation.
-        ProposeCreditTargets(Plan.ID);
+        ProposeCreditTargets(Plan.ID, AllowSingleInvoiceFallback);
+        if not AllowSingleInvoiceFallback and (DocumentType = DocumentType::Invoice) then begin
+            Allocation.Amount := Maximum(0, Allocation."Open Amount" - GetCreditsForInvoice(Plan.ID, DocumentNo));
+            if Allocation.Amount > RemainingCash then
+                Allocation.Amount := RemainingCash;
+            Allocation.Modify(true);
+        end;
     end;
 
     procedure Recalculate(PlanID: Guid)
@@ -404,32 +433,50 @@ codeunit 60101 "ESV PP Allocation Mgt."
             Error(PostedErr);
     end;
 
-    local procedure IdentifyCustomer(var BankLine: Record "Bank Acc. Reconciliation Line"; References: List of [Text])
+    local procedure GetReferenceType(DocumentNo: Code[20]): Enum "ESV PP Document Type"
+    var
+        DocumentType: Enum "ESV PP Document Type";
+    begin
+        case CopyStr(DocumentNo, 1, 2) of
+            'MT':
+                exit(DocumentType::Order);
+            'MA':
+                exit(DocumentType::Invoice);
+            'KR', 'KK':
+                exit(DocumentType::"Credit Memo");
+            else
+                Error(FullDocumentNoErr);
+        end;
+    end;
+
+    local procedure IdentifyCustomer(var BankLine: Record "Bank Acc. Reconciliation Line"; ReferenceTypes: Dictionary of [Code[20], Enum "ESV PP Document Type"])
     var
         SalesHeader: Record "Sales Header";
         Entry: Record "Cust. Ledger Entry";
         Customer: Record Customer;
         AppliedEntry: Record "Applied Payment Entry";
-        Reference: Text;
+        Reference: Code[20];
+        DocumentType: Enum "ESV PP Document Type";
         CustomerNo: Code[20];
     begin
         // Resolve orders first, independently of generic private-customer bank matching.
-        foreach Reference in References do
-            if CopyStr(Reference, 1, 2) = 'MT' then begin
+        foreach Reference in ReferenceTypes.Keys() do
+            if ReferenceTypes.Get(Reference) = DocumentType::Order then begin
                 if not SalesHeader.Get(SalesHeader."Document Type"::Order, Reference) then
                     Error(DocumentMissingErr, Reference);
                 SalesHeader.TestField("Bill-to Customer No.");
                 SalesHeader.TestField("Currency Code", BankLine.GetCurrencyCode());
                 CheckSameCustomer(CustomerNo, SalesHeader."Bill-to Customer No.");
             end;
-        foreach Reference in References do
-            if CopyStr(Reference, 1, 2) in ['MA', 'KR', 'KK'] then begin
+        foreach Reference in ReferenceTypes.Keys() do begin
+            DocumentType := ReferenceTypes.Get(Reference);
+            if DocumentType in [DocumentType::Invoice, DocumentType::"Credit Memo"] then begin
                 Entry.Reset();
                 Entry.SetRange("Document No.", Reference);
                 Entry.SetRange("Currency Code", BankLine.GetCurrencyCode());
                 Entry.SetRange(Open, true);
                 Entry.SetRange(Reversed, false);
-                if CopyStr(Reference, 1, 2) = 'MA' then
+                if DocumentType = DocumentType::Invoice then
                     Entry.SetRange("Document Type", Entry."Document Type"::Invoice)
                 else
                     Entry.SetRange("Document Type", Entry."Document Type"::"Credit Memo");
@@ -445,6 +492,7 @@ codeunit 60101 "ESV PP Allocation Mgt."
                 Entry.FindFirst();
                 CheckSameCustomer(CustomerNo, Entry."Customer No.");
             end;
+        end;
         if CustomerNo = '' then
             Error(NoReferencesErr);
         Customer.Get(CustomerNo);
@@ -525,10 +573,9 @@ codeunit 60101 "ESV PP Allocation Mgt."
         SalesHeader: Record "Sales Header";
         Entry: Record "Cust. Ledger Entry";
     begin
-        case CopyStr(Allocation."Document No.", 1, 2) of
-            'MT':
+        case Allocation."Document Type" of
+            Allocation."Document Type"::Order:
                 begin
-                    Allocation."Document Type" := Allocation."Document Type"::Order;
                     SalesHeader.ReadIsolation(IsolationLevel::UpdLock);
                     if not SalesHeader.Get(SalesHeader."Document Type"::Order, Allocation."Document No.") then
                         Error(DocumentMissingErr, Allocation."Document No.");
@@ -538,7 +585,7 @@ codeunit 60101 "ESV PP Allocation Mgt."
                     Allocation."Order Created At" := SalesHeader.SystemCreatedAt;
                     Allocation."Open Amount" := OrderAvailable(SalesHeader, Allocation."Plan ID");
                 end;
-            'MA', 'KR', 'KK':
+            Allocation."Document Type"::Invoice, Allocation."Document Type"::"Credit Memo":
                 begin
                     Entry.ReadIsolation(IsolationLevel::UpdLock);
                     Entry.SetRange("Customer No.", Allocation."Customer No.");
@@ -546,13 +593,10 @@ codeunit 60101 "ESV PP Allocation Mgt."
                     Entry.SetRange("Currency Code", Allocation."Currency Code");
                     Entry.SetRange(Open, true);
                     Entry.SetRange(Reversed, false);
-                    if CopyStr(Allocation."Document No.", 1, 2) = 'MA' then begin
-                        Allocation."Document Type" := Allocation."Document Type"::Invoice;
-                        Entry.SetRange("Document Type", Entry."Document Type"::Invoice);
-                    end else begin
-                        Allocation."Document Type" := Allocation."Document Type"::"Credit Memo";
+                    if Allocation."Document Type" = Allocation."Document Type"::Invoice then
+                        Entry.SetRange("Document Type", Entry."Document Type"::Invoice)
+                    else
                         Entry.SetRange("Document Type", Entry."Document Type"::"Credit Memo");
-                    end;
                     if Entry.Count() <> 1 then
                         Error(DocumentMissingErr, Allocation."Document No.");
                     Entry.FindFirst();
@@ -566,27 +610,35 @@ codeunit 60101 "ESV PP Allocation Mgt."
         end;
     end;
 
-    local procedure ProposeCreditTargets(PlanID: Guid)
+    local procedure ProposeCreditTargets(PlanID: Guid; AllowSingleInvoiceFallback: Boolean)
     var
         Credit: Record "ESV PP Allocation";
         Invoice: Record "ESV PP Allocation";
         CreditHeader: Record "Sales Cr.Memo Header";
+        TargetInvoiceNo: Code[20];
     begin
         Credit.SetRange("Plan ID", PlanID);
         Credit.SetRange("Document Type", Credit."Document Type"::"Credit Memo");
+        Credit.SetRange("Credit Target Invoice No.", '');
+        Invoice.SetRange("Plan ID", PlanID);
+        Invoice.SetRange("Document Type", Invoice."Document Type"::Invoice);
         if Credit.FindSet() then
             repeat
-                Invoice.SetRange("Plan ID", PlanID);
-                Invoice.SetRange("Document Type", Invoice."Document Type"::Invoice);
+                Clear(TargetInvoiceNo);
                 if CreditHeader.Get(Credit."Document No.") then
                     if CreditHeader."Applies-to Doc. Type" = CreditHeader."Applies-to Doc. Type"::Invoice then
-                        Invoice.SetRange("Document No.", CreditHeader."Applies-to Doc. No.");
-                if Invoice.Count() = 1 then begin
-                    Invoice.FindFirst();
-                    Credit."Credit Target Invoice No." := Invoice."Document No.";
-                    Credit.Modify(true);
+                        TargetInvoiceNo := CreditHeader."Applies-to Doc. No.";
+                if (TargetInvoiceNo <> '') or AllowSingleInvoiceFallback then begin
+                    if TargetInvoiceNo <> '' then
+                        Invoice.SetRange("Document No.", TargetInvoiceNo)
+                    else
+                        Invoice.SetRange("Document No.");
+                    if Invoice.Count() = 1 then begin
+                        Invoice.FindFirst();
+                        Credit."Credit Target Invoice No." := Invoice."Document No.";
+                        Credit.Modify(true);
+                    end;
                 end;
-                Invoice.Reset();
             until Credit.Next() = 0;
     end;
 
