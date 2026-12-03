@@ -172,6 +172,7 @@ codeunit 60103 "ESV PP Posting Mgt."
         Allocation: Record "ESV PP Allocation";
         Invoice: Record "ESV PP Allocation";
         ApplyEntries: Codeunit "ESV PP Apply Entries";
+        JournalFields: Codeunit "ESV PP Journal Fields";
         CreditEntryNo: Integer;
     begin
         Plan.ReadIsolation(IsolationLevel::UpdLock);
@@ -203,6 +204,7 @@ codeunit 60103 "ESV PP Posting Mgt."
         Plan.Status := Plan.Status::Posted;
         Plan.Modify();
         ApplyExistingOrderInvoices(Plan.ID);
+        JournalFields.Refresh(PlanID);
     end;
 
     local procedure ApplyExistingOrderInvoices(PlanID: Guid)

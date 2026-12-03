@@ -51,6 +51,7 @@ table 60101 "ESV PP Allocation"
         key(Document; "Document Type", "Document No.", "Customer No.", "Currency Code") { }
         key(Payment; "Payment Entry No.") { }
         key(PlanTotals; "Plan ID", "Document Type") { SumIndexFields = Amount, "Applied Amount"; }
+        key(CreditProposal; "Plan ID", "Document Type", Amount) { }
     }
     trigger OnModify()
     begin

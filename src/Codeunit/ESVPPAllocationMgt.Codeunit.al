@@ -4,7 +4,6 @@ using Microsoft.Bank.Reconciliation;
 using Microsoft.Finance.Currency;
 using Microsoft.Sales.Customer;
 using Microsoft.Sales.Document;
-using Microsoft.Sales.History;
 using Microsoft.Sales.Receivables;
 
 codeunit 60101 "ESV PP Allocation Mgt."
@@ -14,6 +13,7 @@ codeunit 60101 "ESV PP Allocation Mgt."
         Plan: Record "ESV PP Payment Plan";
         Allocation: Record "ESV PP Allocation";
         Parser: Codeunit "ESV PP Reference Parser";
+        JournalFields: Codeunit "ESV PP Journal Fields";
         References: List of [Text];
         ManualReferences: Dictionary of [Code[20], Enum "ESV PP Document Type"];
         ReferenceTypes: Dictionary of [Code[20], Enum "ESV PP Document Type"];
@@ -37,6 +37,7 @@ codeunit 60101 "ESV PP Allocation Mgt."
                 until Allocation.Next() = 0;
             Allocation.Reset();
             Plan.Delete(true);
+            BankLine.GetBySystemId(BankLine.SystemId);
         end;
         if References.Count() = 0 then
             Error(NoReferencesErr);
@@ -75,8 +76,9 @@ codeunit 60101 "ESV PP Allocation Mgt."
             Allocation.Amount := Allocation."Open Amount";
             Allocation.Insert(true);
         end;
-        ProposeCreditTargets(Plan.ID, true);
         Recalculate(Plan.ID);
+        JournalFields.Refresh(Plan.ID);
+        BankLine.GetBySystemId(Plan.ID);
     end;
 
     procedure AddDocumentFromLine(PlanID: Guid; SourceLineNo: Integer; DocumentNo: Code[20])
@@ -112,20 +114,26 @@ codeunit 60101 "ESV PP Allocation Mgt."
             Error(FullDocumentNoErr);
         if References.Get(1) <> DocumentNo then
             Error(FullDocumentNoErr);
-        AddDocumentToPlan(PlanID, GetReferenceType(DocumentNo), DocumentNo, true);
+        AddDocument(PlanID, GetReferenceType(DocumentNo), DocumentNo);
     end;
 
     procedure AddDocument(PlanID: Guid; DocumentType: Enum "ESV PP Document Type"; DocumentNo: Code[20])
+    var
+        DocumentNos: List of [Code[20]];
     begin
-        AddDocumentToPlan(PlanID, DocumentType, DocumentNo, false);
+        DocumentNos.Add(DocumentNo);
+        AddDocuments(PlanID, DocumentType, DocumentNos);
     end;
 
-    local procedure AddDocumentToPlan(PlanID: Guid; DocumentType: Enum "ESV PP Document Type"; DocumentNo: Code[20]; AllowSingleInvoiceFallback: Boolean)
+    procedure AddDocuments(PlanID: Guid; DocumentType: Enum "ESV PP Document Type"; DocumentNos: List of [Code[20]])
     var
         Plan: Record "ESV PP Payment Plan";
         BankLine: Record "Bank Acc. Reconciliation Line";
         Allocation: Record "ESV PP Allocation";
-        RemainingCash: Decimal;
+        Preview: Record "ESV PP Allocation" temporary;
+        JournalFields: Codeunit "ESV PP Journal Fields";
+        DocumentNo: Code[20];
+        FirstNewLineNo: Integer;
         NextLineNo: Integer;
     begin
         Plan.ReadIsolation(IsolationLevel::UpdLock);
@@ -134,47 +142,103 @@ codeunit 60101 "ESV PP Allocation Mgt."
         Plan.TestField("Payment Entry No.", 0);
         BankLine.GetBySystemId(Plan.ID);
         CheckSnapshot(Plan, BankLine);
-        if DocumentNo = '' then
-            Error(FullDocumentNoErr);
         Allocation.SetRange("Plan ID", Plan.ID);
-        Allocation.SetRange("Document No.", DocumentNo);
-        if not Allocation.IsEmpty() then
-            Error(DuplicateDocumentErr, DocumentNo);
-        Allocation.SetRange("Document No.");
         if Allocation.FindLast() then
             NextLineNo := Allocation."Line No.";
-        Plan.CalcFields("Cash Allocated");
-        RemainingCash := Maximum(0, Plan."Payment Amount" - Plan."Cash Allocated");
-        Allocation.Init();
-        Allocation."Plan ID" := Plan.ID;
-        Allocation."Line No." := NextLineNo + 10000;
-        Allocation."Document No." := DocumentNo;
-        Allocation."Document Type" := DocumentType;
-        Allocation."Customer No." := Plan."Customer No.";
-        Allocation."Currency Code" := Plan."Currency Code";
-        Allocation."Manually Added" := true;
-        ResolveDocument(Allocation);
-        Allocation.Amount := Allocation."Open Amount";
-        if Allocation."Document Type" <> Allocation."Document Type"::"Credit Memo" then
-            if Allocation.Amount > RemainingCash then
-                Allocation.Amount := RemainingCash;
-        Allocation.Insert(true);
-        ProposeCreditTargets(Plan.ID, AllowSingleInvoiceFallback);
-        if not AllowSingleInvoiceFallback and (DocumentType = DocumentType::Invoice) then begin
-            Allocation.Amount := Maximum(0, Allocation."Open Amount" - GetCreditsForInvoice(Plan.ID, DocumentNo));
-            if Allocation.Amount > RemainingCash then
-                Allocation.Amount := RemainingCash;
-            Allocation.Modify(true);
+        FirstNewLineNo := NextLineNo + 10000;
+        foreach DocumentNo in DocumentNos do begin
+            if DocumentNo = '' then
+                Error(FullDocumentNoErr);
+            Allocation.SetRange("Document No.", DocumentNo);
+            if not Allocation.IsEmpty() then
+                Error(DuplicateDocumentErr, DocumentNo);
+            Allocation.SetRange("Document No.");
+            NextLineNo += 10000;
+            Allocation.Init();
+            Allocation."Plan ID" := Plan.ID;
+            Allocation."Line No." := NextLineNo;
+            Allocation."Document No." := DocumentNo;
+            Allocation."Document Type" := DocumentType;
+            Allocation."Customer No." := Plan."Customer No.";
+            Allocation."Currency Code" := Plan."Currency Code";
+            Allocation."Manually Added" := true;
+            ResolveDocument(Allocation);
+            if DocumentType = DocumentType::"Credit Memo" then
+                Allocation.Amount := Allocation."Open Amount";
+            Allocation.Insert(true);
         end;
+        LoadAllocationPreview(Plan.ID, Preview);
+        FinishAddedDocuments(Plan, DocumentType, FirstNewLineNo, NextLineNo, Preview);
+        ApplyAllocationPreview(Preview);
+        JournalFields.Refresh(Plan.ID);
+    end;
+
+    procedure LoadAllocationPreview(PlanID: Guid; var Preview: Record "ESV PP Allocation" temporary)
+    var
+        Allocation: Record "ESV PP Allocation";
+    begin
+        Allocation.SetRange("Plan ID", PlanID);
+        if Allocation.FindSet() then
+            repeat
+                Preview := Allocation;
+                Preview.Insert(false);
+            until Allocation.Next() = 0;
+    end;
+
+    local procedure ApplyAllocationPreview(var Preview: Record "ESV PP Allocation" temporary)
+    var
+        Allocation: Record "ESV PP Allocation";
+    begin
+        if Preview.FindSet() then
+            repeat
+                Allocation.Get(Preview."Plan ID", Preview."Line No.");
+                if (Allocation.Amount <> Preview.Amount) or (Allocation."Credit Target Invoice No." <> Preview."Credit Target Invoice No.") then begin
+                    Allocation.Amount := Preview.Amount;
+                    Allocation."Credit Target Invoice No." := Preview."Credit Target Invoice No.";
+                    Allocation.Modify(true);
+                end;
+            until Preview.Next() = 0;
+    end;
+
+    procedure FinishAddedDocuments(Plan: Record "ESV PP Payment Plan"; DocumentType: Enum "ESV PP Document Type"; FirstNewLineNo: Integer; LastNewLineNo: Integer; var Source: Record "ESV PP Allocation" temporary): Decimal
+    var
+        Allocation: Record "ESV PP Allocation" temporary;
+        CashAllocated: Decimal;
+        RemainingCash: Decimal;
+    begin
+        ProposeCreditTargets(Plan.ID, Source);
+        Allocation.Copy(Source, true);
+        Allocation.Reset();
+        Allocation.SetRange("Plan ID", Plan.ID);
+        Allocation.SetFilter("Document Type", '<>%1', DocumentType::"Credit Memo");
+        Allocation.CalcSums(Amount);
+        CashAllocated := Allocation.Amount;
+        Allocation.SetRange("Document Type");
+        if DocumentType <> DocumentType::"Credit Memo" then begin
+            RemainingCash := Maximum(0, Plan."Payment Amount" - CashAllocated);
+            Allocation.SetRange("Line No.", FirstNewLineNo, LastNewLineNo);
+            if Allocation.FindSet() then
+                repeat
+                    Allocation.Amount := Allocation."Open Amount";
+                    if DocumentType = DocumentType::Invoice then
+                        Allocation.Amount := Maximum(0, Allocation.Amount - GetPreviewCredits(Plan.ID, Allocation."Document No.", Source));
+                    if Allocation.Amount > RemainingCash then
+                        Allocation.Amount := RemainingCash;
+                    RemainingCash -= Allocation.Amount;
+                    CashAllocated += Allocation.Amount;
+                    Allocation.Modify(false);
+                until Allocation.Next() = 0;
+        end;
+        exit(CashAllocated);
     end;
 
     procedure Recalculate(PlanID: Guid)
     var
         Plan: Record "ESV PP Payment Plan";
         Allocation: Record "ESV PP Allocation";
-        Credit: Record "ESV PP Allocation";
-        CreditAmount: Decimal;
+        Preview: Record "ESV PP Allocation" temporary;
     begin
+        Plan.ReadIsolation(IsolationLevel::UpdLock);
         Plan.Get(PlanID);
         Plan.TestField(Status, Plan.Status::Draft);
         Allocation.SetRange("Plan ID", PlanID);
@@ -184,20 +248,13 @@ codeunit 60101 "ESV PP Allocation Mgt."
                 Allocation.Amount := Allocation."Open Amount";
                 Allocation.Modify(true);
             until Allocation.Next() = 0;
+        LoadAllocationPreview(PlanID, Preview);
+        ProposeCreditTargets(PlanID, Preview);
+        ApplyAllocationPreview(Preview);
         Allocation.SetRange("Document Type", Allocation."Document Type"::Invoice);
         if Allocation.FindSet() then
             repeat
-                if Allocation."Document Type" = Allocation."Document Type"::Invoice then begin
-                    CreditAmount := 0;
-                    Credit.SetRange("Plan ID", PlanID);
-                    Credit.SetRange("Document Type", Credit."Document Type"::"Credit Memo");
-                    Credit.SetRange("Credit Target Invoice No.", Allocation."Document No.");
-                    if Credit.FindSet() then
-                        repeat
-                            CreditAmount += Credit.Amount;
-                        until Credit.Next() = 0;
-                    Allocation.Amount := Maximum(0, Allocation.Amount - CreditAmount);
-                end;
+                Allocation.Amount := Maximum(0, Allocation."Open Amount" - GetCreditsForInvoice(PlanID, Allocation."Document No."));
                 Allocation.Modify(true);
             until Allocation.Next() = 0;
         LimitSingleCashAllocation(Plan);
@@ -225,6 +282,7 @@ codeunit 60101 "ESV PP Allocation Mgt."
         Allocation: Record "ESV PP Allocation";
         Fresh: Record "ESV PP Allocation";
         Currency: Record Currency;
+        JournalFields: Codeunit "ESV PP Journal Fields";
         CashAmount: Decimal;
         CreditAmount: Decimal;
     begin
@@ -278,12 +336,14 @@ codeunit 60101 "ESV PP Allocation Mgt."
         BankLine.TransferRemainingAmountToAccount();
         BankLine.GetBySystemId(Plan.ID);
         BankLine.AcceptApplication();
+        JournalFields.Refresh(Plan.ID);
     end;
 
     procedure Reopen(PlanID: Guid)
     var
         Plan: Record "ESV PP Payment Plan";
         BankLine: Record "Bank Acc. Reconciliation Line";
+        JournalFields: Codeunit "ESV PP Journal Fields";
     begin
         Plan.Get(PlanID);
         Plan.TestField(Status, Plan.Status::Approved);
@@ -299,11 +359,13 @@ codeunit 60101 "ESV PP Allocation Mgt."
             BankLine.Validate("Account No.", Plan."Customer No.");
             BankLine.Modify(true);
         end;
+        JournalFields.Refresh(Plan.ID);
     end;
 
     procedure ClearUnpostedPlan(PlanID: Guid)
     var
         Plan: Record "ESV PP Payment Plan";
+        JournalFields: Codeunit "ESV PP Journal Fields";
     begin
         Plan.ReadIsolation(IsolationLevel::UpdLock);
         if not Plan.Get(PlanID) then
@@ -314,12 +376,14 @@ codeunit 60101 "ESV PP Allocation Mgt."
         Plan.Status := Plan.Status::Draft;
         Plan.Modify();
         Plan.Delete(true);
+        JournalFields.Refresh(PlanID);
     end;
 
     procedure RemoveAllocation(var BankLine: Record "Bank Acc. Reconciliation Line")
     begin
         CheckIncomingLine(BankLine);
         ClearUnpostedPlan(BankLine.SystemId);
+        BankLine.GetBySystemId(BankLine.SystemId);
         BankLine.RejectAppliedPayment();
         BankLine.GetBySystemId(BankLine.SystemId);
     end;
@@ -348,20 +412,29 @@ codeunit 60101 "ESV PP Allocation Mgt."
 
     procedure OrderAvailable(SalesHeader: Record "Sales Header"; ExcludePlanID: Guid): Decimal
     var
+        Available: Decimal;
+    begin
+        if not TryOrderAvailable(SalesHeader, ExcludePlanID, Available) then
+            Error(PrepaymentOrderErr, SalesHeader."No.");
+        exit(Available);
+    end;
+
+    procedure TryOrderAvailable(SalesHeader: Record "Sales Header"; ExcludePlanID: Guid; var Available: Decimal): Boolean
+    var
         SalesLine: Record "Sales Line";
         Reserved: Record "ESV PP Allocation";
         Plan: Record "ESV PP Payment Plan";
         LegacyPayment: Record "Cust. Ledger Entry";
         Currency: Record Currency;
-        Available: Decimal;
     begin
+        Clear(Available);
         SalesLine.SetRange("Document Type", SalesHeader."Document Type");
         SalesLine.SetRange("Document No.", SalesHeader."No.");
         if SalesLine.FindSet() then
             repeat
                 if SalesLine.Quantity <> 0 then begin
                     if SalesLine."Prepmt. Amt. Inv." <> 0 then
-                        Error(PrepaymentOrderErr, SalesHeader."No.");
+                        exit(false);
                     Available += SalesLine."Amount Including VAT" *
                         (SalesLine.Quantity - SalesLine."Quantity Invoiced") / SalesLine.Quantity;
                 end;
@@ -388,7 +461,8 @@ codeunit 60101 "ESV PP Allocation Mgt."
                     Available += LegacyPayment."Remaining Amount";
             until LegacyPayment.Next() = 0;
         Currency.Initialize(SalesHeader."Currency Code");
-        exit(Maximum(0, Round(Available, Currency."Amount Rounding Precision")));
+        Available := Maximum(0, Round(Available, Currency."Amount Rounding Precision"));
+        exit(true);
     end;
 
     procedure GetOrderReceived(OrderNo: Code[20]; CustomerNo: Code[20]; CurrencyCode: Code[10]): Decimal
@@ -610,33 +684,47 @@ codeunit 60101 "ESV PP Allocation Mgt."
         end;
     end;
 
-    local procedure ProposeCreditTargets(PlanID: Guid; AllowSingleInvoiceFallback: Boolean)
+    local procedure ProposeCreditTargets(PlanID: Guid; var Source: Record "ESV PP Allocation" temporary)
     var
-        Credit: Record "ESV PP Allocation";
-        Invoice: Record "ESV PP Allocation";
-        CreditHeader: Record "Sales Cr.Memo Header";
-        TargetInvoiceNo: Code[20];
+        Credit: Record "ESV PP Allocation" temporary;
+        Invoice: Record "ESV PP Allocation" temporary;
+        TargetInvoice: Record "ESV PP Allocation" temporary;
+        Available: Decimal;
+        TargetCashLimit: Decimal;
     begin
+        Credit.Copy(Source, true);
+        Invoice.Copy(Source, true);
+        TargetInvoice.Copy(Source, true);
+        Credit.Reset();
+        Invoice.Reset();
+        Credit.SetCurrentKey("Plan ID", "Document Type", Amount);
+        Credit.SetAscending(Amount, false);
         Credit.SetRange("Plan ID", PlanID);
         Credit.SetRange("Document Type", Credit."Document Type"::"Credit Memo");
         Credit.SetRange("Credit Target Invoice No.", '');
+        Credit.SetFilter(Amount, '>0');
         Invoice.SetRange("Plan ID", PlanID);
         Invoice.SetRange("Document Type", Invoice."Document Type"::Invoice);
         if Credit.FindSet() then
             repeat
-                Clear(TargetInvoiceNo);
-                if CreditHeader.Get(Credit."Document No.") then
-                    if CreditHeader."Applies-to Doc. Type" = CreditHeader."Applies-to Doc. Type"::Invoice then
-                        TargetInvoiceNo := CreditHeader."Applies-to Doc. No.";
-                if (TargetInvoiceNo <> '') or AllowSingleInvoiceFallback then begin
-                    if TargetInvoiceNo <> '' then
-                        Invoice.SetRange("Document No.", TargetInvoiceNo)
-                    else
-                        Invoice.SetRange("Document No.");
-                    if Invoice.Count() = 1 then begin
-                        Invoice.FindFirst();
-                        Credit."Credit Target Invoice No." := Invoice."Document No.";
-                        Credit.Modify(true);
+                TargetInvoice.Init();
+                Clear(TargetCashLimit);
+                if Invoice.FindSet() then
+                    repeat
+                        if Invoice."Open Amount" > TargetInvoice."Open Amount" then begin
+                            Available := Invoice."Open Amount" - GetPreviewCredits(PlanID, Invoice."Document No.", Source);
+                            if Available >= Credit.Amount then begin
+                                TargetInvoice := Invoice;
+                                TargetCashLimit := Available - Credit.Amount;
+                            end;
+                        end;
+                    until Invoice.Next() = 0;
+                if TargetInvoice."Document No." <> '' then begin
+                    Credit."Credit Target Invoice No." := TargetInvoice."Document No.";
+                    Credit.Modify(false);
+                    if TargetInvoice.Amount > TargetCashLimit then begin
+                        TargetInvoice.Amount := TargetCashLimit;
+                        TargetInvoice.Modify(false);
                     end;
                 end;
             until Credit.Next() = 0;
@@ -665,11 +753,27 @@ codeunit 60101 "ESV PP Allocation Mgt."
     var
         Credit: Record "ESV PP Allocation";
     begin
+        SetCreditFilters(Credit, PlanID, InvoiceNo);
+        Credit.CalcSums(Amount);
+        exit(Credit.Amount);
+    end;
+
+    local procedure GetPreviewCredits(PlanID: Guid; InvoiceNo: Code[20]; var Source: Record "ESV PP Allocation" temporary): Decimal
+    var
+        Credit: Record "ESV PP Allocation" temporary;
+    begin
+        Credit.Copy(Source, true);
+        Credit.Reset();
+        SetCreditFilters(Credit, PlanID, InvoiceNo);
+        Credit.CalcSums(Amount);
+        exit(Credit.Amount);
+    end;
+
+    local procedure SetCreditFilters(var Credit: Record "ESV PP Allocation"; PlanID: Guid; InvoiceNo: Code[20])
+    begin
         Credit.SetRange("Plan ID", PlanID);
         Credit.SetRange("Document Type", Credit."Document Type"::"Credit Memo");
         Credit.SetRange("Credit Target Invoice No.", InvoiceNo);
-        Credit.CalcSums(Amount);
-        exit(Credit.Amount);
     end;
 
     local procedure Maximum(First: Decimal; Second: Decimal): Decimal

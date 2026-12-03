@@ -8,6 +8,9 @@ permissionset 60100 "ESV PP PAYMENTS"
     Caption = 'Payment Allocations';
     Permissions =
         page "ESV PP Add Document" = X,
+        page "ESV PP Document Picker" = X,
+        table "ESV PP Picker Line" = X,
+        codeunit "ESV PP Document Picker" = X,
         tabledata "Data Exch." = R,
         tabledata "ESV PP Payment Plan" = RIMD,
         tabledata "ESV PP Allocation" = RIMD,
@@ -19,6 +22,7 @@ permissionset 60100 "ESV PP PAYMENTS"
         codeunit "ESV PP Detect Line" = X,
         codeunit "ESV PP Approve Line" = X,
         codeunit "ESV PP Batch Mgt." = X,
+        codeunit "ESV PP Journal Fields" = X,
         codeunit "ESV PP Reference Parser" = X,
         codeunit "ESV PP Allocation Mgt." = X,
         codeunit "ESV PP Apply Entries" = X,

@@ -150,6 +150,7 @@ codeunit 60102 "ESV PP Apply Entries"
         Log: Record "ESV PP Application Log";
         Detail: Record "Detailed Cust. Ledg. Entry";
         Payment: Record "Cust. Ledger Entry";
+        JournalFields: Codeunit "ESV PP Journal Fields";
     begin
         Plan.ReadIsolation(IsolationLevel::UpdLock);
         Plan.Get(PlanID);
@@ -166,6 +167,7 @@ codeunit 60102 "ESV PP Apply Entries"
         Payment.Modify(false);
         Plan.Status := Plan.Status::Cancelled;
         Plan.Modify();
+        JournalFields.Refresh(PlanID);
     end;
 
     var

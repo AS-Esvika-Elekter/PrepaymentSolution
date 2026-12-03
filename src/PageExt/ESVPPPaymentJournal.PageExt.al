@@ -8,18 +8,18 @@ pageextension 60100 "ESV PP Payment Journal" extends "Payment Reconciliation Jou
     {
         addafter("Transaction Text")
         {
-            field(ESVPPDocuments; DocumentReferences)
+            field(ESVPPDocuments; Rec."ESV PP Documents")
             {
                 CaptionML = ENU = 'Allocation Documents', ETI = 'Jaotuse dokumendid';
                 ApplicationArea = All;
                 Editable = false;
-                ToolTip = 'Specifies all MT, MA, KR and KK references in this payment allocation. Open the plan to inspect each document.';
+                ToolTip = 'Specifies the document numbers in this payment allocation. Open the plan to inspect each document.';
                 trigger OnDrillDown()
                 begin
                     OpenAllocation();
                 end;
             }
-            field(ESVPPStatus; PlanStatusText)
+            field(ESVPPStatus; Rec."ESV PP Status")
             {
                 CaptionML = ENU = 'Allocation Status', ETI = 'Jaotuse staatus';
                 ApplicationArea = All;
@@ -45,14 +45,14 @@ pageextension 60100 "ESV PP Payment Journal" extends "Payment Reconciliation Jou
                 SelectedLine: Record "Bank Acc. Reconciliation Line";
                 AppliedEntry: Record "Applied Payment Entry";
                 Mgt: Codeunit "ESV PP Allocation Mgt.";
+                LineID: Guid;
             begin
-                CurrPage.SetSelectionFilter(SelectedLine);
-                if SelectedLine.FindSet() then
-                    repeat
-                        AppliedEntry.FilterAppliedPmtEntry(SelectedLine);
-                        if AppliedEntry.IsEmpty() then
-                            Mgt.ClearUnpostedPlan(SelectedLine.SystemId);
-                    until SelectedLine.Next() = 0;
+                foreach LineID in GetSelectedLineIDs() do begin
+                    SelectedLine.GetBySystemId(LineID);
+                    AppliedEntry.FilterAppliedPmtEntry(SelectedLine);
+                    if AppliedEntry.IsEmpty() then
+                        Mgt.ClearUnpostedPlan(LineID);
+                end;
                 CurrPage.Update(false);
             end;
         }
@@ -82,12 +82,12 @@ pageextension 60100 "ESV PP Payment Journal" extends "Payment Reconciliation Jou
                 var
                     SelectedLine: Record "Bank Acc. Reconciliation Line";
                     Mgt: Codeunit "ESV PP Allocation Mgt.";
+                    LineID: Guid;
                 begin
-                    CurrPage.SetSelectionFilter(SelectedLine);
-                    if SelectedLine.FindSet() then
-                        repeat
-                            Mgt.RemoveAllocation(SelectedLine);
-                        until SelectedLine.Next() = 0;
+                    foreach LineID in GetSelectedLineIDs() do begin
+                        SelectedLine.GetBySystemId(LineID);
+                        Mgt.RemoveAllocation(SelectedLine);
+                    end;
                     CurrPage.Update(false);
                 end;
             }
@@ -115,12 +115,12 @@ pageextension 60100 "ESV PP Payment Journal" extends "Payment Reconciliation Jou
                 var
                     SelectedLine: Record "Bank Acc. Reconciliation Line";
                     Mgt: Codeunit "ESV PP Allocation Mgt.";
+                    LineID: Guid;
                 begin
-                    CurrPage.SetSelectionFilter(SelectedLine);
-                    if SelectedLine.FindSet() then
-                        repeat
-                            Mgt.Detect(SelectedLine);
-                        until SelectedLine.Next() = 0;
+                    foreach LineID in GetSelectedLineIDs() do begin
+                        SelectedLine.GetBySystemId(LineID);
+                        Mgt.Detect(SelectedLine);
+                    end;
                     CurrPage.Update(false);
                 end;
             }
@@ -147,14 +147,11 @@ pageextension 60100 "ESV PP Payment Journal" extends "Payment Reconciliation Jou
                 ToolTip = 'Validate and approve all selected allocation plans. Any ambiguous or excessive allocation stops the transaction.';
                 trigger OnAction()
                 var
-                    SelectedLine: Record "Bank Acc. Reconciliation Line";
                     Mgt: Codeunit "ESV PP Allocation Mgt.";
+                    LineID: Guid;
                 begin
-                    CurrPage.SetSelectionFilter(SelectedLine);
-                    if SelectedLine.FindSet() then
-                        repeat
-                            Mgt.Approve(SelectedLine.SystemId);
-                        until SelectedLine.Next() = 0;
+                    foreach LineID in GetSelectedLineIDs() do
+                        Mgt.Approve(LineID);
                     CurrPage.Update(false);
                 end;
             }
@@ -163,15 +160,10 @@ pageextension 60100 "ESV PP Payment Journal" extends "Payment Reconciliation Jou
     trigger OnAfterGetRecord()
     var
         Plan: Record "ESV PP Payment Plan";
-        Mgt: Codeunit "ESV PP Allocation Mgt.";
     begin
-        Clear(DocumentReferences);
-        Clear(PlanStatusText);
         Clear(PlanStatusStyle);
         Clear(AllocatedAmount);
         if Plan.Get(Rec.SystemId) then begin
-            DocumentReferences := Mgt.GetDocumentReferences(Plan.ID);
-            PlanStatusText := Format(Plan.Status);
             Plan.CalcFields("Cash Allocated");
             AllocatedAmount := Plan."Cash Allocated";
             if (AllocatedAmount <> Rec."Statement Amount") or HasUnresolvedCredit(Plan.ID) then
@@ -179,6 +171,21 @@ pageextension 60100 "ESV PP Payment Journal" extends "Payment Reconciliation Jou
             else
                 PlanStatusStyle := Format(PageStyle::Favorable);
         end;
+    end;
+
+    local procedure GetSelectedLineIDs(): List of [Guid]
+    var
+        SelectedLine: Record "Bank Acc. Reconciliation Line";
+        LineIDs: List of [Guid];
+    begin
+        // Updating a sort or filter field can move a row out of the selected view.
+        CurrPage.SetSelectionFilter(SelectedLine);
+        SelectedLine.SetLoadFields(SystemId);
+        if SelectedLine.FindSet() then
+            repeat
+                LineIDs.Add(SelectedLine.SystemId);
+            until SelectedLine.Next() = 0;
+        exit(LineIDs);
     end;
 
     local procedure HasUnresolvedCredit(PlanID: Guid): Boolean
@@ -212,8 +219,6 @@ pageextension 60100 "ESV PP Payment Journal" extends "Payment Reconciliation Jou
     end;
 
     var
-        DocumentReferences: Text;
-        PlanStatusText: Text;
         PlanStatusStyle: Text;
         AllocatedAmount: Decimal;
 }
