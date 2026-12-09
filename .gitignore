@@ -1,4 +1,5 @@
 *.app
+!Esvika_PrepaymentSolution_*.app
 /.vscode/rad.json
 /.vscode/.alcache/
 /.vscode/.altemplates/
